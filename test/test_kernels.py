@@ -334,3 +334,44 @@ def test_dynamic_coefficients_must_match_the_grid():
     params = {"D_values": lambda t: np.ones((2, 5)) * su.DIFFUSION_COEFFICIENT}
     with pytest.raises(ValueError, match="2D D_values must have shape"):
         Solver(state, "diffusion", {"diffusion": params})
+
+
+@pytest.mark.parametrize("boundary_condition", ["dirichlet", "neumann", "outflow"])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_tr_bdf2_python_source_matches_compiled_kernel(boundary_condition, dynamic):
+    """Compiled TR-BDF2 kernel matches its Python source bitwise for all boundaries."""
+    r = np.linspace(0.0, 1.0, 16)
+    p = np.array([50.0, 75.0, 100.0])
+    t = np.linspace(0.0, 0.05, 5)
+    D_base = np.linspace(0.5, 2.0, p.size)[:, None] * np.ones((1, r.size))
+    D_param = (
+        (lambda ti: (1.0 + ti.to_value(su.TIME)) * D_base * su.DIFFUSION_COEFFICIENT)
+        if dynamic
+        else D_base * su.DIFFUSION_COEFFICIENT
+    )
+    psi0 = np.exp(-(((r - 0.4) / 0.15) ** 2))[None, :] * np.ones((p.size, 1))
+
+    def _run():
+        grid = Grid(
+            r_centers=r * su.LENGTH, p_centers=p * su.MOMENTUM, t_grid=t * su.TIME
+        )
+        state = State(psi_p=psi0 * su.PSI_P, grid=grid, particle=Particle.PROTON)
+        solver = Solver(
+            state,
+            "diffusion",
+            {
+                "diffusion": {
+                    "D_values": D_param,
+                    "boundary_condition": boundary_condition,
+                    "psi_end": 0.01 * su.PSI_P,
+                    "time_scheme": "tr-bdf2",
+                }
+            },
+        )
+        return solver.run().psi_p.to_value(su.PSI_P)
+
+    compiled = _run()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _use_python_kernels(monkeypatch)
+        python = _run()
+    np.testing.assert_array_equal(python, compiled)

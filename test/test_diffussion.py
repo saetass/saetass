@@ -440,3 +440,146 @@ def test_state_size_must_match_operator_grid():
     )
     with pytest.raises(ValueError, match="1D state values must have size N"):
         diffusion.advance(1, state)
+
+
+class TestTRBDF2:
+    """Tests for the L-stable TR-BDF2 diffusion time scheme."""
+
+    def test_unknown_time_scheme_raises(self):
+        grid = Grid(r_centers=np.linspace(0.0, 1.0, 5) * su.LENGTH)
+        params = DiffusionSolver.convert_params(
+            {
+                "D_values": np.ones(5) * su.DIFFUSION_COEFFICIENT,
+                "time_scheme": "rk4",
+            },
+            grid,
+        )
+        with pytest.raises(ValueError, match="Unknown time_scheme: rk4"):
+            DiffusionSolver(grid, np.array([0.0, 0.01]), params)
+
+    def test_analytical_sinc_second_order(self):
+        r_grid = np.linspace(0.0, 1.0, 400) * su.LENGTH
+        r_raw = r_grid.to_value(su.LENGTH)
+        t_final, D_const = 0.1, 1.0
+        f_initial = (np.pi / 2) * np.sinc(r_raw) * su.PSI_P
+        f_exact = f_initial.to_value(su.PSI_P) * np.exp(-(np.pi**2) * D_const * t_final)
+
+        errors = []
+        for n_t in (11, 21):
+            t_grid = np.linspace(0.0, t_final, n_t) * su.TIME
+            res = run_diffusion_test(
+                {"r_grid": r_grid, "t_grid": t_grid},
+                {
+                    "D_values": np.full(r_raw.size, D_const) * su.DIFFUSION_COEFFICIENT,
+                    "psi_end": 0.0 * su.PSI_P,
+                    "time_scheme": "tr-bdf2",
+                },
+                f_initial,
+            ).flatten()
+            errors.append(np.max(np.abs(res - f_exact)))
+
+        assert errors[1] < 2e-4
+        assert errors[0] / errors[1] > 3.5  # second order in time
+
+    @pytest.mark.parametrize("boundary_condition", ["dirichlet", "neumann", "outflow"])
+    def test_dynamic_D_and_boundary_conditions(self, boundary_condition):
+        r_grid = np.linspace(0.0, 2.0, 40) * su.LENGTH
+        t_grid = np.linspace(0.0, 0.05, 11) * su.TIME
+        r_raw = r_grid.to_value(su.LENGTH)
+        f_init = np.exp(-((r_raw - 0.8) ** 2) / (2 * 0.2**2)) * su.PSI_P
+
+        def D_dyn(t):
+            return (
+                np.full(r_raw.size, 0.5 + 2.0 * t.to_value(su.TIME))
+                * su.DIFFUSION_COEFFICIENT
+            )
+
+        res = run_diffusion_test(
+            {"r_grid": r_grid, "t_grid": t_grid},
+            {
+                "D_values": D_dyn,
+                "psi_end": 0.0 * su.PSI_P,
+                "boundary_condition": boundary_condition,
+                "time_scheme": "tr-bdf2",
+            },
+            f_init,
+        )
+        assert np.all(np.isfinite(res))
+        assert np.all(res >= -1e-12)
+
+    def test_damps_oscillations_at_diffusion_jump(self):
+        # Regression test for #54: large Fourier number next to a 10^3 jump in D.
+        # Crank-Nicolson lets stiff modes ring with alternating signs; TR-BDF2 damps them.
+        r = np.linspace(0.0, 10.0, 201)
+        D = np.where(r <= 5.0, 1.0, 1e3)
+        t = np.linspace(0.0, 0.2, 21)  # Fo >> 1 in the outer region
+        psi0 = np.where(r <= 5.0, 1.0, 0.0)
+
+        cn = run_diffusion_test(
+            {"r_grid": r, "t_grid": t},
+            {"D_values": D, "psi_end": 0.0 * su.PSI_P, "time_scheme": "crank-nicolson"},
+            psi0,
+        ).flatten()
+        trbdf2 = run_diffusion_test(
+            {"r_grid": r, "t_grid": t},
+            {"D_values": D, "psi_end": 0.0 * su.PSI_P, "time_scheme": "tr-bdf2"},
+            psi0,
+        ).flatten()
+
+        assert np.min(cn) < -1e-4  # CN produces negative oscillations
+        assert np.min(trbdf2) >= -1e-12  # TR-BDF2 stays non-negative and smooth
+
+    def test_conserves_particles_with_narrow_source_at_large_fourier(self):
+        # Regression test for #74: narrow source on a grid refined around the source
+        # at large Fourier number. Crank-Nicolson rings to negative values that the
+        # hyperbolic positivity floor clips (creating mass); TR-BDF2 conserves particles.
+        r = np.concatenate(
+            [
+                [0.0],
+                np.linspace(0.05, 0.8, 20),
+                np.linspace(0.81, 1.2, 80),
+                np.linspace(1.25, 5.0, 40),
+            ]
+        )
+        t = np.linspace(0.0, 0.2, 41)
+        grid = Grid(r_centers=r * su.LENGTH, t_grid=t * su.TIME)
+        v = np.where(r < 2.5, 0.5, 0.0) * su.VELOCITY
+        D = np.full(r.size, 5.0) * su.DIFFUSION_COEFFICIENT
+        source = np.zeros(r.size)
+        i_src = int(np.argmin(np.abs(r - 1.0)))
+        source[i_src] = 1.0
+        volumes = grid.volumes.to_value(su.VOLUME)
+        injected = source[i_src] * volumes[i_src] * t[-1]
+
+        def _run(scheme):
+            state = State(
+                psi_p=np.zeros(r.size) * su.PSI_P, grid=grid, particle=Particle.PROTON
+            )
+            solver = Solver(
+                state=state,
+                problem_type="advection-diffusion-source",
+                operator_params={
+                    "advection": {
+                        "v_centers": v,
+                        "inflow_value_U": 0.0 * su.AREA * su.PSI_P,
+                    },
+                    "diffusion": {
+                        "D_values": D,
+                        "boundary_condition": "neumann",
+                        "time_scheme": scheme,
+                    },
+                    "source": {"source": source * su.SOURCE_PSI_P},
+                },
+                quiet=True,
+            )
+            return solver, solver.run().psi_p.to_value(su.PSI_P)
+
+        cn_solver, psi_cn = _run("crank-nicolson")
+        tr_solver, psi_tr = _run("tr-bdf2")
+        diff_diag = next(
+            op for op in tr_solver.diagnostics().operators if op.name == "diffusion"
+        )
+        assert diff_diag.numbers["fourier_number"] > 100.0
+        assert np.sum(psi_cn * volumes) / injected > 1.5
+        assert np.min(psi_tr) >= 0.0
+        assert np.isclose(np.sum(psi_tr * volumes) / injected, 1.0, rtol=2e-3)

@@ -5,9 +5,11 @@ The Crank-Nicolson step of every momentum is a tridiagonal system :math:`A f^{n+
 :py:func:`assemble_rows` builds the face coefficients, conductances and matrices of every
 momentum and eliminates :math:`A` forward, storing its inverse pivots, which only has to be
 redone when the time step or the coefficients change; :py:func:`solve_rows` then builds the
-right-hand side and substitutes, for every step. Both advance blocks of :py:data:`BLOCK`
-momenta together, and the blocks are distributed over threads by :py:mod:`saetass.parallel`,
-so the results do not depend on the number of threads.
+right-hand side and substitutes, for every step. :py:func:`solve_rows_tr_bdf2` follows that
+step, of a fraction :py:data:`TR_BDF2_GAMMA` of the time step, with a BDF2 step that reuses
+the same elimination. All advance blocks of :py:data:`BLOCK` momenta together, and the blocks
+are distributed over threads by :py:mod:`saetass.parallel`, so the results do not depend on
+the number of threads.
 """
 
 import numpy as np
@@ -19,6 +21,14 @@ from ..parallel import twin_kernel
 #: of :py:func:`solve_rows`, in nanoseconds, to choose their threads.
 ASSEMBLE_NS_PER_CELL = 12.0
 SOLVE_NS_PER_CELL = 5.0
+
+#: Fraction of the time step taken by the Crank-Nicolson stage of TR-BDF2, :math:`2 - \sqrt{2}`,
+#: for which the matrix of its BDF2 stage is that of the Crank-Nicolson stage.
+TR_BDF2_GAMMA = 2.0 - np.sqrt(2.0)
+#: Weights of the Crank-Nicolson stage and of the start of the step in the BDF2 stage,
+#: :math:`1 / (\gamma (2 - \gamma))` and :math:`(1 - \gamma)^2 / (\gamma (2 - \gamma))`.
+_BDF2_STAGE = 1.0 / (TR_BDF2_GAMMA * (2.0 - TR_BDF2_GAMMA))
+_BDF2_START = (1.0 - TR_BDF2_GAMMA) ** 2 / (TR_BDF2_GAMMA * (2.0 - TR_BDF2_GAMMA))
 
 #: Codes of the outer boundary conditions passed to the kernels.
 BOUNDARY_CODES = {"dirichlet": 0, "outflow": 1, "neumann": 2}
@@ -282,10 +292,75 @@ def _solve_block(
                 out[s, 0] = rhs * inv_pivots[s, 0]
             else:
                 out[s, i] = (rhs - a_lower[s, i] * out[s, i - 1]) * inv_pivots[s, i]
-    # Back substitution
+    _back_substitute(upper, out, start, stop)
+
+
+@njit(cache=True)
+def _back_substitute(upper, out, start, stop):
+    """Back substitution of rows ``start:stop`` of ``out``, in place."""
+    N = out.shape[1]
     for i in range(N - 2, -1, -1):
         for s in range(start, stop):
             out[s, i] = out[s, i] - upper[s, i] * out[s, i + 1]
+
+
+@njit(cache=True)
+def _bdf2_block(
+    f, mass, a_lower, inv_pivots, upper, psi_end, dirichlet, out, start, stop
+):
+    r"""
+    BDF2 stage of TR-BDF2 for rows ``start:stop``: solve :math:`A x = M (c_1 u^* - c_2 f)`, with the Crank-Nicolson stage :math:`u^*` in ``out``, into ``out``.
+
+    The right-hand side is diagonal, so the forward substitution overwrites :math:`u^*` cell by cell.
+    """
+    N = f.shape[1]
+    n_psi_end = psi_end.shape[0]
+    for i in range(N):
+        for s in range(start, stop):
+            rhs = mass[i] * (_BDF2_STAGE * out[s, i] - _BDF2_START * f[s, i])
+            if dirichlet and i == N - 1:
+                rhs = psi_end[0] if n_psi_end == 1 else psi_end[s]
+            if i == 0:
+                out[s, 0] = rhs * inv_pivots[s, 0]
+            else:
+                out[s, i] = (rhs - a_lower[s, i] * out[s, i - 1]) * inv_pivots[s, i]
+    _back_substitute(upper, out, start, stop)
+
+
+@njit(cache=True)
+def _tr_bdf2_block(
+    f,
+    b_lower,
+    b_diag,
+    b_upper,
+    a_lower,
+    inv_pivots,
+    upper,
+    mass,
+    psi_end,
+    dirichlet,
+    out,
+    start,
+    stop,
+):
+    """TR-BDF2 step of rows ``start:stop``: a Crank-Nicolson stage and a BDF2 stage, into ``out``."""
+    _solve_block(
+        f,
+        b_lower,
+        b_diag,
+        b_upper,
+        a_lower,
+        inv_pivots,
+        upper,
+        psi_end,
+        dirichlet,
+        out,
+        start,
+        stop,
+    )
+    _bdf2_block(
+        f, mass, a_lower, inv_pivots, upper, psi_end, dirichlet, out, start, stop
+    )
 
 
 @twin_kernel()
@@ -320,6 +395,56 @@ def solve_rows(
             a_lower,
             inv_pivots,
             upper,
+            psi_end,
+            dirichlet,
+            out,
+            block * BLOCK,
+            min((block + 1) * BLOCK, n_rows),
+        )
+
+
+@twin_kernel()
+def solve_rows_tr_bdf2(
+    f,
+    b_lower,
+    b_diag,
+    b_upper,
+    a_lower,
+    inv_pivots,
+    upper,
+    mass,
+    psi_end,
+    dirichlet,
+    out,
+):
+    r"""
+    TR-BDF2 step of every momentum, with the elimination of :py:func:`assemble_rows` for a time step :math:`\gamma \Delta t`.
+
+    A Crank-Nicolson stage :math:`A u^* = B f` advances :math:`f` by :math:`\gamma \Delta t`, with
+    :math:`\gamma` = :py:data:`TR_BDF2_GAMMA`, and a BDF2 stage through :math:`f`, :math:`u^*` and
+    the result completes the step. For this :math:`\gamma` both stages share the matrix :math:`A`,
+    and the right-hand side of the second is the mass matrix :math:`M = 2 V / (\gamma \Delta t)`
+    times a combination of :math:`u^*` and :math:`f`. The step is second order and L-stable: unlike
+    Crank-Nicolson it damps the modes of short wavelength however large the diffusion number.
+
+    Parameters
+    ----------
+    f, b_lower, b_diag, b_upper, a_lower, inv_pivots, upper, psi_end, dirichlet, out : numpy.ndarray
+        As in :py:func:`solve_rows`.
+    mass : numpy.ndarray
+        Diagonal :math:`2 V / (\gamma \Delta t)` of the mass matrix, length ``N``.
+    """
+    n_rows = f.shape[0]
+    for block in prange((n_rows + BLOCK - 1) // BLOCK):
+        _tr_bdf2_block(
+            f,
+            b_lower,
+            b_diag,
+            b_upper,
+            a_lower,
+            inv_pivots,
+            upper,
+            mass,
             psi_end,
             dirichlet,
             out,

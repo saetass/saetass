@@ -25,9 +25,14 @@ def velocity_divergence(grid: Grid, v_centers: np.ndarray) -> np.ndarray:
         \langle \nabla \cdot v \rangle_i = \frac{A_{i+1/2}\, v_{i+1/2} - A_{i-1/2}\, v_{i-1/2}}{V_i},
 
     with the face areas :py:attr:`~saetass.grid.Grid.face_areas` and cell volumes :py:attr:`~saetass.grid.Grid.volumes` of the grid.
-    The velocities at the faces are those of the advection operator: interpolated linearly between the two neighbouring centers at internal faces, and extrapolated linearly from the two closest centers at the boundary faces.
+    At an internal face, the velocity is reconstructed from the upwind center (on the side the flow comes from) with the minmod-limited slope of :math:`v` there, the smaller of the slopes towards its two neighbours, or zero if they have opposite signs.
+    At the boundary faces it is extrapolated linearly from the two closest centers.
+    A linear flow, such as :math:`v \propto r`, is reconstructed exactly, and a smooth one to second order, as the linear interpolation of the advection operator would.
     A cell centered at the origin is the ball inside its outer face, with no flow through its center.
+
     Across a shock, the averages of the cells next to it add up to the jump of :math:`r^2 v`, whatever the resolution.
+    The limiter puts the whole jump in the first cell downstream of it: its distribution is flat, close to its value at the shock, whereas the distribution of the last cell upstream is lower by the precursor of the accelerated particles over that cell.
+    Splitting the jump between both cells, as an interpolated face velocity does, compresses too little, which steepens the spectrum of diffusive shock acceleration by an error of first order in the cell size over the diffusion length :math:`D / v`.
 
     Parameters
     ----------
@@ -60,12 +65,32 @@ def _divergence(geometry: tuple[np.ndarray, ...], v_centers: np.ndarray) -> np.n
     centers, faces, areas, inv_volumes = geometry
     v_centers = np.asarray(v_centers, dtype=float)
     v_faces = np.empty(v_centers.shape[:-1] + (faces.size,))
-    # Internal faces: the distance-weighted interpolation of the advection operator
+    # Internal faces: extrapolated from the upwind center with the minmod of the slopes
+    # on both sides of it, beyond the first and last centers extrapolated linearly
     dist_left = faces[1:-1] - centers[:-1]
     dist_right = centers[1:] - faces[1:-1]
-    v_faces[..., 1:-1] = (
+    slopes = np.diff(v_centers, axis=-1) / (centers[1:] - centers[:-1])
+    if slopes.shape[-1] > 1:
+        first = 2.0 * slopes[..., :1] - slopes[..., 1:2]
+        last = 2.0 * slopes[..., -1:] - slopes[..., -2:-1]
+    else:
+        first = last = slopes
+    left = np.concatenate([first, slopes], axis=-1)
+    right = np.concatenate([slopes, last], axis=-1)
+    limited = np.where(
+        np.sign(left) == np.sign(right),
+        np.where(np.abs(left) < np.abs(right), left, right),
+        0.0,
+    )
+    # The upwind side follows the sign of the interpolation of the advection operator
+    interpolated = (
         v_centers[..., :-1] * dist_right + v_centers[..., 1:] * dist_left
     ) / (dist_left + dist_right)
+    v_faces[..., 1:-1] = np.where(
+        interpolated >= 0.0,
+        v_centers[..., :-1] + limited[..., :-1] * dist_left,
+        v_centers[..., 1:] - limited[..., 1:] * dist_right,
+    )
     # Boundary faces: linear extrapolation from the two closest centers
     slope = (v_centers[..., -1] - v_centers[..., -2]) / (centers[-1] - centers[-2])
     v_faces[..., -1] = v_centers[..., -1] + slope * (faces[-1] - centers[-1])
@@ -136,7 +161,7 @@ class LossSolver(HyperbolicSolver):
         \dot{p}_\mathrm{ad} = -\frac{p}{3}\, \nabla \cdot v,
 
     is added to :math:`\dot{p}`: a loss where the flow expands and a gain where it is compressed. Together with :py:class:`~saetass.solvers.advection_solver.AdvectionSolver`, it completes the transport equation of :cite:ct:`Parker1965`.
-    The divergence is averaged over each radial cell by :py:func:`velocity_divergence`. At a shock, it concentrates the velocity jump in the cells next to it, which together with diffusion produces diffusive shock acceleration (:cite:ct:`Drury1983`), provided that the diffusion length :math:`D / v` spans several radial cells.
+    The divergence is averaged over each radial cell by :py:func:`velocity_divergence`. At a shock, it concentrates the velocity jump in the first cell downstream of it, which together with diffusion produces diffusive shock acceleration (:cite:ct:`Drury1983`), provided that the diffusion length :math:`D / v` spans several radial cells.
 
     Parameters
     ----------
@@ -162,7 +187,7 @@ class LossSolver(HyperbolicSolver):
         adiabatic_losses : bool, optional
             Whether to add the adiabatic momentum change :math:`-(p/3)\, \nabla \cdot v` of the flow ``v_centers_physical`` to ``P_dot``. Requires a radial axis. Default is ``False``.
         v_centers_physical : astropy.units.Quantity or callable, optional
-            Velocity of the flow at the radial cell centers for the adiabatic losses, of shape ``(n_r,)`` or ``(n_p, n_r)``. A callable must have signature ``v_centers_physical(t: Quantity) -> Quantity``. A :py:class:`~saetass.parameters.Separable` is also accepted. Only used with ``adiabatic_losses=True``. Units compatible with :py:data:`~saetass.units.VELOCITY`. Default is the ``v_centers`` of the advection operator, which :py:class:`~saetass.solver.Solver` passes when the problem includes advection.
+            Velocity of the flow at the radial cell centers for the adiabatic losses, of shape ``(n_r,)`` or ``(n_p, n_r)``. A callable must have signature ``v_centers_physical(t: Quantity) -> Quantity``. A :py:class:`~saetass.parameters.Separable` is also accepted; the divergence of each of its profiles is computed on its own, which is the divergence of the flow for a single profile with positive factors, but only approximates it otherwise, since the limited face velocities of :py:func:`velocity_divergence` are not linear in the flow. Only used with ``adiabatic_losses=True``. Units compatible with :py:data:`~saetass.units.VELOCITY`. Default is the ``v_centers`` of the advection operator, which :py:class:`~saetass.solver.Solver` passes when the problem includes advection.
     """
 
     PARAM_SPECS = MappingProxyType(
