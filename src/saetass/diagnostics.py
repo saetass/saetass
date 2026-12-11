@@ -9,6 +9,7 @@ Each operator reports its characteristic timescale and the dimensionless numbers
 - **Diffusion** reports its Fourier number, generalized to the non-uniform spherical grid as :math:`\max_i \Delta t\,(G_{i-1/2} + G_{i+1/2}) / (2 V_i)`, with face conductances :math:`G` and cell volumes :math:`V`, which reduces to :math:`D \Delta t / \Delta r^2` on uniform Cartesian grids.
   Crank-Nicolson is unconditionally stable and is guaranteed to preserve positivity when this number is at most one.
   Larger values mainly cost accuracy on features resolved by few cells, while smooth solutions tolerate values of hundreds, which are common in astrophysical setups, so this number is reported but not warned about.
+  Above about ten, Crank-Nicolson barely damps perturbations of the scale of the grid, and those that another operator adds at every step, such as the compression at a shock, oscillate; the L-stable ``time_scheme='tr-bdf2'`` of the diffusion operator damps them.
   Its timescale is the diffusion time across the domain, :math:`L^2 / \max D`.
 - **Time-dependent sources** report their variation timescale :math:`\tau_Q = \max |Q| / \max |\partial_t Q|` and the relative change of the source over one step, :math:`\Delta t / \tau_Q`.
   The magnitude of a source does not define a timescale: the transport equation is linear, so scaling :math:`Q` only scales the part of the solution it produces, while each step injects :math:`Q` evaluated at its start, which is accurate only if :math:`Q` changes little within the step.

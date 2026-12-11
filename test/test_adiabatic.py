@@ -44,19 +44,31 @@ class TestVelocityDivergence:
         v = np.where(r < 5.0, 4.0, (5.0 / np.maximum(r, 5.0)) ** 2)
         divergence = velocity_divergence(grid, v)
         volumes = grid.volumes.to_value(su.VOLUME) / (4.0 * np.pi)
-        shock = slice(99, 102)
-        # Upstream expands as 2 v / r, downstream is incompressible, the shock compresses
+        # Upstream (including the last cell before the shock) expands as 2 v / r;
+        # the upwind minmod limiter puts the whole shock jump in the first downstream cell
         np.testing.assert_allclose(
-            divergence[50:98],
-            3 * 4 * np.diff(faces[50:99] ** 2) / np.diff(faces[50:99] ** 3),
+            divergence[50:100],
+            3 * 4 * np.diff(faces[50:101] ** 2) / np.diff(faces[50:101] ** 3),
         )
-        np.testing.assert_allclose(divergence[103:-1], 0.0, atol=1e-4)
-        assert np.all(divergence[shock] <= 0.0)
-        # Gauss: the compression of the shock cells is the jump of r^2 v
-        compression = np.sum(divergence[shock] * volumes[shock])
-        # The telescoping sum leaves the fluxes through the outer faces of the shock cells
-        expected = faces[102] ** 2 * 0.5 * (v[101] + v[102]) - faces[99] ** 2 * 4.0
-        np.testing.assert_allclose(compression, expected, rtol=1e-12)
+        np.testing.assert_allclose(divergence[102:-1], 0.0, atol=1e-4)
+        assert divergence[100] < 0.0
+        # Gauss: the compression of the first downstream cell matches the jump of r^2 v
+        compression = divergence[100] * volumes[100]
+        expected = 5.0**2 - faces[100] ** 2 * 4.0
+        np.testing.assert_allclose(compression, expected, rtol=1e-4)
+
+    def test_negative_flow_and_two_cell_grid(self):
+        # Negative flow exercises the downwind branch of the upwind reconstruction
+        r = np.linspace(1.0, 5.0, 9)
+        grid = _radial_grid(r)
+        v = np.where(r < 3.0, -1.0, -4.0)
+        div = velocity_divergence(grid, v)
+        assert np.all(np.isfinite(div))
+        # Two cells: slopes has length 1
+        two = _radial_grid(np.array([1.0, 2.0]))
+        np.testing.assert_allclose(
+            velocity_divergence(two, np.array([0.7, 1.4])), 2.1, rtol=1e-13
+        )
 
     def test_cell_at_the_origin_is_a_ball(self):
         # Grid places the first face at -dr / 2; the divergence uses the ball r < dr / 2

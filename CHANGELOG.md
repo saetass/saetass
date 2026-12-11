@@ -4,6 +4,14 @@ All notable changes to SAETASS are documented here. The format is based on [Keep
 
 ## [Unreleased]
 
+### Added
+
+- `DiffusionSolver` accepts `time_scheme="tr-bdf2"`, an L-stable second-order diffusion scheme that damps grid-scale oscillations at large Fourier numbers ([#54](https://github.com/saetass/saetass/issues/54), [#74](https://github.com/saetass/saetass/issues/74)).
+
+### Changed
+
+- `velocity_divergence` reconstructs internal face velocities from the upwind center with a minmod limiter, placing the velocity jump of a shock in the first downstream cell and removing the first-order steepening error in diffusive shock acceleration.
+
 ## [0.6.2] - 2026-11-24
 
 ### Fixed

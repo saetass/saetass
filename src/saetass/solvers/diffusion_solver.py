@@ -14,6 +14,9 @@ from . import diffusion_kernels as kernels
 
 logger = logging.getLogger(__name__)
 
+#: Time schemes of :py:class:`DiffusionSolver`.
+TIME_SCHEMES = ("crank-nicolson", "tr-bdf2")
+
 
 class DiffusionSolver(SubSolver):
     r"""
@@ -27,6 +30,10 @@ class DiffusionSolver(SubSolver):
 
     using a Crank-Nicolson scheme whose tridiagonal systems are solved by the Thomas algorithm, one momentum per row of a compiled kernel.
     The forward elimination of the implicit matrix only depends on the time step and the diffusion coefficients, so with static coefficients it is computed once and each step only builds the right-hand side and substitutes.
+
+    Crank-Nicolson is unconditionally stable, but it barely damps the modes of the scale of the grid when the diffusion number :math:`D \Delta t / h^2` is large: their amplification factor tends to :math:`-1`.
+    A perturbation of that scale added at every step by another operator, such as the compression at a shock, then oscillates instead of diffusing away.
+    ``time_scheme='tr-bdf2'`` replaces each step by the TR-BDF2 scheme, a Crank-Nicolson stage of :math:`(2 - \sqrt{2})\,\Delta t` followed by a BDF2 stage with the same matrix: it is also second order, but L-stable, so it damps those modes for any diffusion number, at about twice the cost of the substitutions.
 
     The scheme is cell-centred finite volume on a non-uniform radial grid. The flux at each internal face is computed via a harmonic-mean diffusion coefficient, ensuring continuity of the flux even for discontinuous :math:`D`,
 
@@ -54,6 +61,8 @@ class DiffusionSolver(SubSolver):
             Outer boundary condition. Default is ``'dirichlet'``.
         psi_end : astropy.units.Quantity or callable, optional
             Differential density :math:`\psi` at the outer boundary for the Dirichlet condition. Units compatible with :py:data:`~saetass.units.PSI_P`. A callable must have signature ``psi_end(t: Quantity) -> Quantity``. Default is zero.
+        time_scheme : ``{'crank-nicolson', 'tr-bdf2'}``, optional
+            Time integration of each step. ``'tr-bdf2'`` is L-stable and damps grid-scale oscillations at large diffusion numbers. Default is ``'crank-nicolson'``.
     """
 
     PARAM_SPECS = MappingProxyType(
@@ -63,6 +72,7 @@ class DiffusionSolver(SubSolver):
             ),
             "psi_end": ParamSpec(su.PSI_P, dynamic=True),
             "boundary_condition": ParamSpec(),
+            "time_scheme": ParamSpec(),
         }
     )
 
@@ -89,11 +99,12 @@ class DiffusionSolver(SubSolver):
                 "fourier_number"
             ]
             logger.debug(
-                "DiffusionSolver: %s of %s, %s boundary, %s coefficients, "
+                "DiffusionSolver: %s of %s, %s boundary, %s coefficients, %s, "
                 "time step %.4g %s, Fourier number %.4g at t = %.4g %s",
                 plural(self.n_p, "row"),
                 plural(self.N, "cell"),
                 self.boundary_condition,
+                self.time_scheme,
                 "time-dependent" if self.is_D_dynamic else "static",
                 self._dt,
                 su.TIME,
@@ -128,6 +139,12 @@ class DiffusionSolver(SubSolver):
         ).lower()
         if self.boundary_condition not in kernels.BOUNDARY_CODES:
             raise ValueError(f"Unknown boundary_condition: {self.boundary_condition}")
+        self.time_scheme = self.params.get("time_scheme", "crank-nicolson").lower()
+        if self.time_scheme not in TIME_SCHEMES:
+            raise ValueError(
+                f"Unknown time_scheme: {self.time_scheme}; "
+                f"expected one of {', '.join(TIME_SCHEMES)}"
+            )
 
         if callable(D_input):
             self.is_D_dynamic = True
@@ -232,7 +249,7 @@ class DiffusionSolver(SubSolver):
         """
         Advance the :py:class:`~saetass.state.State` by ``n_steps`` in :py:attr:`~saetass.solvers.diffusion_solver.DiffusionSolver.t_grid`.
 
-        Uses a Crank-Nicolson scheme solved simultaneously via a batched Thomas (tridiagonal) solver.
+        Uses a Crank-Nicolson (or TR-BDF2) scheme solved simultaneously via a batched Thomas (tridiagonal) solver.
 
         Parameters
         ----------
@@ -341,6 +358,7 @@ class DiffusionSolver(SubSolver):
         Fourier number of the Crank-Nicolson step and diffusion time across the domain.
 
         The Fourier number is :math:`\max_i \Delta t\,(G_{i-1/2} + G_{i+1/2}) / (2 V_i)`, the condition for the explicit half of the scheme to have non-negative coefficients.
+        It is computed for the whole step with either time scheme; above one, ``'tr-bdf2'`` damps the grid-scale modes that Crank-Nicolson lets oscillate.
         See :py:meth:`~saetass.solver.SubSolver.characteristic_scales`.
         """
         D_values = self.diffusion_coefficients(t)
@@ -393,12 +411,18 @@ class DiffusionSolver(SubSolver):
     def _advance_all_slices_batched(self, dt: float, f_all: np.ndarray) -> np.ndarray:
         """
         Crank-Nicolson step of every momentum: solve ``A f_new = B f``, with ``f_all`` and the result of shape ``(n_p, N)``.
+
+        With ``time_scheme='tr-bdf2'`` the Crank-Nicolson step covers a fraction :py:data:`~saetass.solvers.diffusion_kernels.TR_BDF2_GAMMA` of ``dt`` and a BDF2 stage with the same matrix completes it.
         """
         cells = self.n_p * self.N
+        tr_bdf2 = self.time_scheme == "tr-bdf2"
+        dt_matrices = kernels.TR_BDF2_GAMMA * dt if tr_bdf2 else dt
         # The matrices and the elimination of A depend on dt and D: redo them only when either changes
-        if self.is_D_dynamic or dt != self._matrices_dt:
-            self._build_matrices(dt)
-            self._matrices_dt = dt
+        if self.is_D_dynamic or dt_matrices != self._matrices_dt:
+            self._build_matrices(dt_matrices)
+            self._matrices_dt = dt_matrices
+            if tr_bdf2:
+                self._mass = 2.0 * self.V / dt_matrices
 
         dirichlet = self.boundary_condition == "dirichlet"
         psi_end = np.asarray(self.psi_end if dirichlet else 0.0, dtype=float).ravel()
@@ -407,6 +431,22 @@ class DiffusionSolver(SubSolver):
                 f"psi_end must have 1 or {self.n_p} values, got {psi_end.size}."
             )
         f_new = np.empty((self.n_p, self.N))
+        if tr_bdf2:
+            kernels.solve_rows_tr_bdf2(
+                threads_for(self._n_blocks, cells * 2.0 * kernels.SOLVE_NS_PER_CELL),
+                np.ascontiguousarray(f_all, dtype=float),
+                self._B_lower,
+                self._B_diag,
+                self._B_upper,
+                self._A_lower,
+                self._inv_pivots,
+                self._upper,
+                self._mass,
+                psi_end,
+                dirichlet,
+                f_new,
+            )
+            return f_new
         kernels.solve_rows(
             threads_for(self._n_blocks, cells * kernels.SOLVE_NS_PER_CELL),
             np.ascontiguousarray(f_all, dtype=float),
